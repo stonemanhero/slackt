@@ -2,12 +2,14 @@
 
 A fast, lightweight, translucent-friendly **Terminal UI (TUI)** Slack client written in Pure Rust (`ratatui` + `crossterm` + `tokio` + `reqwest` + `tokio-tungstenite`).
 
+![Slackt TUI](assets/images/screenshot-1.png)
+
 ---
 
 ## Features
 
 - **Real-Time Socket Mode (`◉ Live`) + Smart Fallback Polling** — Instant live push for messages, bot/integration cards, thread replies, edits, deletes, and reactions over a single persistent WebSocket.
-- **Full Unread & Thread Tracking** — Highlights unread channels, private groups, Group DMs (`● (N)`), and unread thread replies (`↳ (↳N)`), with one-key jump to next unread (`n`) and optional unreads-first sorting (`S`).
+- **Full Unread, Thread & Online Presence Tracking** — Highlights unread channels, private groups, Group DMs (`● (N)`), unread thread replies (`↳ (↳N)`), and DM online status (`●` green online / `○` away), with `[f]` favorites pinned to the top of each section, one-key jump to next unread (`n`), and optional unreads-first sorting (`S`).
 - **Rich Slack Formatting** — Renders Block Kit & attachment cards (Jira, GitHub, n8n, etc.) with full links, `*bold*`, inline `` `code` ``, ```` ```code blocks``` ````, `@user` mentions, `#channel` links, clean Group DM names, and Unicode emojis for `:shortcodes:` & reactions.
 - **Side-by-Side Thread Drawer** — Highlight & navigate individual thread replies (`↑`/`↓`), reply inline, open images/links (`Ctrl+O` / Right-Click), react (`Ctrl+E`), or copy (`Ctrl+Y`).
 - **Send & Receive Files** — Upload files, drag-and-drop paths, open the native OS file picker (`Ctrl+B`), or upload clipboard screenshots (`Ctrl+P`) to any channel or thread; open or download incoming images, files, and links (`o` / Right-Click).
@@ -150,6 +152,7 @@ Press **`h`** or **`?`** inside Slackt anytime for the built-in shortcuts refere
 | `n` / `Ctrl+N` | Jump to next unread channel, Group DM, or DM |
 | `/` | Filter channels & DMs in Sidebar |
 | `S` (in Sidebar) | Toggle Sidebar sort (Unreads first vs. Default) |
+| `f` | Toggle favorite `★` (pins to top of Channels / Group DMs / DMs; saved to config) |
 | `↑`/`↓` or `j`/`k` | Move selection (Mouse Wheel also scrolls; scrolling to top loads older history) |
 | `PgUp` / `PgDn` / `g` / `G` | Jump multiple items or jump to top / bottom |
 | Left-Click | Focus pane, open clicked channel, or select clicked message |

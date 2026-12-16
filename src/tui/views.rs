@@ -219,11 +219,11 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|c| c.unread_count + c.unread_thread_count)
         .sum();
     let title = if !app.sidebar_filter.is_empty() || app.sidebar_filtering {
-        format!(" Channels [/{}] ", app.sidebar_filter)
+        format!(" Conversations [/{}] ", app.sidebar_filter)
     } else if total_unread > 0 {
-        format!(" Channels & DMs ({total_unread} new) ")
+        format!(" Conversations ({total_unread} new) ")
     } else {
-        " Channels & DMs ".to_string()
+        " Conversations ".to_string()
     };
 
     let title_style = if total_unread > 0 {
@@ -290,6 +290,7 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(vis_idx, row)| match *row {
+            SidebarRow::Spacer => ListItem::new(Line::from("")),
             SidebarRow::Header(section) => ListItem::new(Line::from(vec![
                 Span::styled(format!(" ── {section} "), theme::muted()),
             ])),
@@ -299,11 +300,16 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 }
                 let ch = &app.channels[idx];
                 let is_active = app.active_channel_id.as_deref() == Some(ch.id.as_str());
-                let prefix_style = match ch.kind {
-                    ChannelKind::Public => theme::muted(),
-                    ChannelKind::Private => theme::warn(),
-                    ChannelKind::Mpim => theme::accent(),
-                    ChannelKind::Direct => theme::running(),
+                let is_fav = app.is_favorite(&ch.id);
+                let (prefix_str, prefix_style) = match ch.kind {
+                    ChannelKind::Public => ("# ", theme::muted()),
+                    ChannelKind::Private => ("🔒 ", theme::warn()),
+                    ChannelKind::Mpim => ("◉ ", theme::accent()),
+                    ChannelKind::Direct => match app.is_dm_online(ch) {
+                        Some(true) => ("● ", theme::running()),
+                        Some(false) => ("○ ", theme::muted()),
+                        None => ("@ ", theme::muted()),
+                    },
                 };
                 let has_msg_unread = ch.unread_count > 0 && !is_active;
                 let has_thread_unread = ch.unread_thread_count > 0;
@@ -345,15 +351,19 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     (false, true) => format!(" (↳{})", ch.unread_thread_count),
                     (false, false) => String::new(),
                 };
+                let fav_cols: u16 = if is_fav { 2 } else { 0 };
                 let prefix_cols: u16 = if ch.kind == ChannelKind::Private { 3 } else { 2 };
-                let reserved = 2 + prefix_cols + badge.chars().count() as u16;
+                let reserved = 2 + fav_cols + prefix_cols + badge.chars().count() as u16;
                 let max_label_w = list_area.width.saturating_sub(reserved).max(4) as usize;
                 let label = truncate_str(&app.channel_label(ch), max_label_w);
                 let mut spans = vec![
                     marker,
-                    Span::styled(format!("{} ", ch.kind.prefix()), prefix_style),
+                    Span::styled(prefix_str, prefix_style),
                     Span::styled(label, name_style),
                 ];
+                if is_fav {
+                    spans.push(Span::styled(" ★", theme::warn()));
+                }
                 if has_any_unread {
                     spans.push(Span::styled(badge, theme::accent()));
                 }
@@ -370,7 +380,17 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
 fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Messages;
     let title = if let Some(ch) = app.active_channel() {
-        let name = format!("{} {}", ch.kind.prefix(), app.channel_label(ch));
+        let fav_suffix = if app.is_favorite(&ch.id) { " ★" } else { "" };
+        let status_suffix = match app.is_dm_online(ch) {
+            Some(true) => " (online)",
+            Some(false) => " (away)",
+            None => "",
+        };
+        let name = format!(
+            "{} {}{fav_suffix}{status_suffix}",
+            ch.kind.prefix(),
+            app.channel_label(ch)
+        );
         if ch.topic.is_empty() {
             format!(" {name} ")
         } else {
@@ -1102,6 +1122,24 @@ fn render_quick_switch_modal(
                 ch.unread_count > 0 && app.active_channel_id.as_deref() != Some(ch.id.as_str());
             let has_thread_unread = ch.unread_thread_count > 0;
             let has_unread = has_msg_unread || has_thread_unread;
+            let is_fav = app.is_favorite(&ch.id);
+            let (prefix_str, prefix_style) = if ch.kind == ChannelKind::Direct {
+                match app.is_dm_online(ch) {
+                    Some(true) => ("● ", theme::running()),
+                    Some(false) => ("○ ", theme::muted()),
+                    None => ("@ ", theme::cyan()),
+                }
+            } else {
+                (
+                    match ch.kind {
+                        ChannelKind::Public => "# ",
+                        ChannelKind::Private => "🔒 ",
+                        ChannelKind::Mpim => "◉ ",
+                        ChannelKind::Direct => "@ ",
+                    },
+                    theme::cyan(),
+                )
+            };
             let mut spans = vec![
                 if has_msg_unread {
                     Span::styled("● ", theme::warn())
@@ -1110,7 +1148,7 @@ fn render_quick_switch_modal(
                 } else {
                     Span::raw("  ")
                 },
-                Span::styled(format!("{} ", ch.kind.prefix()), theme::cyan()),
+                Span::styled(prefix_str, prefix_style),
                 Span::styled(
                     app.channel_label(ch),
                     if has_unread {
@@ -1120,6 +1158,9 @@ fn render_quick_switch_modal(
                     },
                 ),
             ];
+            if is_fav {
+                spans.push(Span::styled(" ★", theme::warn()));
+            }
             if has_unread {
                 let badge = match (has_msg_unread, has_thread_unread) {
                     (true, true) => format!(" ({} ↳{})", ch.unread_count, ch.unread_thread_count),
@@ -1802,6 +1843,7 @@ fn render_help_modal(f: &mut Frame, scroll: u16, area: Rect) {
         help_row("Ctrl+F", "Search messages (This Channel or All Workspace)"),
         help_row("n / Ctrl+N", "Jump to next unread channel or DM"),
         help_row("S (in Sidebar)", "Toggle Sidebar sort (Unreads first vs. Default)"),
+        help_row("f", "Toggle favorite ★ (pins to top of Channels / Group DMs / DMs)"),
         help_row("N", "Toggle Ubuntu desktop notifications (notify-send)"),
         help_row("Click Pane / Row", "Focus pane or open clicked channel (Mouse Wheel scrolls)"),
         help_row("↑ / ↓  or  j / k", "Move selection in Sidebar or Messages"),

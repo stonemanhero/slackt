@@ -162,6 +162,7 @@ pub struct SearchModal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarRow {
+    Spacer,
     Header(&'static str),
     Channel(usize),
 }
@@ -204,6 +205,7 @@ pub struct App {
     pub workspace: Option<WorkspaceInfo>,
 
     pub users: HashMap<String, User>,
+    pub user_presence: HashMap<String, bool>,
     pub channels: Vec<Channel>,
     pub pending_unreads: HashMap<String, usize>,
     pub unread_thread_parents: HashMap<String, Vec<String>>,
@@ -235,6 +237,8 @@ pub struct App {
     pub last_channel_refresh: Instant,
     pub last_unread_sync: Instant,
     pub unread_sync_done_once: bool,
+    pub last_presence_sync: Instant,
+    pub presence_sync_done_once: bool,
     pub tick_count: u64,
 
     // Clickable layout rects populated during render()
@@ -279,6 +283,7 @@ impl App {
             auth_mode_label,
             workspace: None,
             users: HashMap::new(),
+            user_presence: HashMap::new(),
             channels: Vec::new(),
             pending_unreads: HashMap::new(),
             unread_thread_parents: HashMap::new(),
@@ -306,6 +311,8 @@ impl App {
             last_channel_refresh: Instant::now(),
             last_unread_sync: Instant::now(),
             unread_sync_done_once: false,
+            last_presence_sync: Instant::now(),
+            presence_sync_done_once: false,
             tick_count: 0,
             sidebar_area: Rect::default(),
             sidebar_list_area: Rect::default(),
@@ -338,6 +345,84 @@ impl App {
 
     pub fn channel_label(&self, ch: &Channel) -> String {
         ch.display_label_for(&self.users, self.self_username())
+    }
+
+    pub fn is_favorite(&self, channel_id: &str) -> bool {
+        self.config.favorites.iter().any(|id| id == channel_id)
+    }
+
+    pub fn is_dm_online(&self, ch: &Channel) -> Option<bool> {
+        if ch.kind != ChannelKind::Direct {
+            return None;
+        }
+        let uid = ch.dm_user_id.as_deref()?;
+        self.user_presence.get(uid).copied()
+    }
+
+    pub fn sort_channels(&mut self) {
+        let users_ref = &self.users;
+        let self_user = self.workspace.as_ref().map(|w| w.user.clone());
+        let favs = &self.config.favorites;
+        self.channels.sort_by(|a, b| {
+            let sec_a = match a.kind {
+                ChannelKind::Public | ChannelKind::Private => 0u8,
+                ChannelKind::Direct => 1u8,
+                ChannelKind::Mpim => 2u8,
+            };
+            let sec_b = match b.kind {
+                ChannelKind::Public | ChannelKind::Private => 0u8,
+                ChannelKind::Direct => 1u8,
+                ChannelKind::Mpim => 2u8,
+            };
+            let fav_a = favs.iter().any(|id| id == &a.id);
+            let fav_b = favs.iter().any(|id| id == &b.id);
+            sec_a
+                .cmp(&sec_b)
+                .then_with(|| fav_b.cmp(&fav_a))
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| {
+                    a.display_label_for(users_ref, self_user.as_deref())
+                        .to_lowercase()
+                        .cmp(
+                            &b.display_label_for(users_ref, self_user.as_deref())
+                                .to_lowercase(),
+                        )
+                })
+        });
+    }
+
+    pub fn toggle_favorite(&mut self, channel_id: String) {
+        let label = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| format!("{} {}", c.kind.prefix(), self.channel_label(c)))
+            .unwrap_or_else(|| channel_id.clone());
+
+        let added = if let Some(pos) = self.config.favorites.iter().position(|id| id == &channel_id) {
+            self.config.favorites.remove(pos);
+            false
+        } else {
+            self.config.favorites.push(channel_id.clone());
+            true
+        };
+        let _ = save_config(&self.config);
+        self.sort_channels();
+
+        // Keep sidebar selection on the toggled channel
+        let filtered = self.filtered_channel_indices();
+        if let Some(pos) = filtered
+            .iter()
+            .position(|&idx| self.channels[idx].id == channel_id)
+        {
+            self.sidebar_selected = pos;
+        }
+
+        if added {
+            self.set_toast(format!("★ Added {label} to favorites"), false);
+        } else {
+            self.set_toast(format!("Removed {label} from favorites"), false);
+        }
     }
 
     pub fn filtered_channel_indices(&self) -> Vec<usize> {
@@ -402,6 +487,9 @@ impl App {
                 }
             };
             if last_section != Some(section) {
+                if last_section.is_some() {
+                    rows.push(SidebarRow::Spacer);
+                }
                 rows.push(SidebarRow::Header(section));
                 last_section = Some(section);
             }
@@ -702,6 +790,32 @@ impl App {
                 // (clears stale badges if read on phone/web, 0 API calls when all caught up).
                 self.trigger_unread_sync(is_live);
             }
+
+            if self.presence_sync_done_once
+                && !self.channels.is_empty()
+                && self.last_presence_sync.elapsed() >= Duration::from_secs(150)
+            {
+                self.trigger_presence_sync();
+            }
+        }
+    }
+
+    pub fn trigger_presence_sync(&mut self) {
+        self.last_presence_sync = Instant::now();
+        self.presence_sync_done_once = true;
+        let mut user_ids = Vec::new();
+        for ch in &self.channels {
+            if ch.kind == ChannelKind::Direct {
+                if let Some(uid) = &ch.dm_user_id {
+                    let is_bot = self.users.get(uid).map(|u| u.is_bot).unwrap_or(false);
+                    if !is_bot && !user_ids.contains(uid) {
+                        user_ids.push(uid.clone());
+                    }
+                }
+            }
+        }
+        if !user_ids.is_empty() {
+            self.bridge.send(ApiCommand::SyncPresence { user_ids });
         }
     }
 
@@ -737,6 +851,7 @@ impl App {
             ApiEvent::Connecting => {
                 self.connection = ConnectionState::Connecting;
                 self.unread_sync_done_once = false;
+                self.presence_sync_done_once = false;
             }
             ApiEvent::Connected {
                 workspace,
@@ -753,15 +868,8 @@ impl App {
             }
             ApiEvent::UsersLoaded(users) => {
                 self.users = users;
-                // Re-sort channels now that DM display names can be resolved
-                let users_ref = &self.users;
-                self.channels.sort_by(|a, b| {
-                    a.kind.cmp(&b.kind).then_with(|| {
-                        a.display_label(users_ref)
-                            .to_lowercase()
-                            .cmp(&b.display_label(users_ref).to_lowercase())
-                    })
-                });
+                // Re-sort channels now that DM/Group DM display names can be resolved
+                self.sort_channels();
             }
             ApiEvent::ChannelsLoaded(mut channels) => {
                 // Preserve locally tracked unread & thread-unread counts across periodic channel refreshes
@@ -799,15 +907,8 @@ impl App {
                     ch.unread_thread_count = prev_t.max(tracked_parents);
                 }
 
-                let users_ref = &self.users;
-                channels.sort_by(|a, b| {
-                    a.kind.cmp(&b.kind).then_with(|| {
-                        a.display_label(users_ref)
-                            .to_lowercase()
-                            .cmp(&b.display_label(users_ref).to_lowercase())
-                    })
-                });
                 self.channels = channels;
+                self.sort_channels();
 
                 // Auto-select last channel or first available channel on initial load
                 if self.active_channel_id.is_none() && !self.channels.is_empty() {
@@ -822,10 +923,16 @@ impl App {
                     self.select_channel(id, false);
                 }
 
-                // Trigger initial unread scan now that channels are loaded
+                // Trigger initial unread & presence scans now that channels are loaded
                 if !self.unread_sync_done_once && !self.channels.is_empty() {
                     self.trigger_unread_sync(false);
                 }
+                if !self.presence_sync_done_once && !self.channels.is_empty() {
+                    self.trigger_presence_sync();
+                }
+            }
+            ApiEvent::PresenceUpdated { user_id, online } => {
+                self.user_presence.insert(user_id, online);
             }
             ApiEvent::ChannelUnreadUpdated {
                 channel_id,
@@ -1668,7 +1775,14 @@ impl App {
             KeyCode::Char('r') => {
                 self.bridge.send(ApiCommand::RefreshChannels);
                 self.trigger_unread_sync(false);
-                self.set_toast("Refreshing channels & unreads…", false);
+                self.trigger_presence_sync();
+                self.set_toast("Refreshing channels, unreads & presence…", false);
+            }
+            KeyCode::Char('f') => {
+                if let Some(&real_idx) = filtered.get(self.sidebar_selected) {
+                    let id = self.channels[real_idx].id.clone();
+                    self.toggle_favorite(id);
+                }
             }
             KeyCode::Char('n') => {
                 self.jump_to_next_unread();
@@ -1844,6 +1958,11 @@ impl App {
             }
             KeyCode::Char('n') => {
                 self.jump_to_next_unread();
+            }
+            KeyCode::Char('f') => {
+                if let Some(id) = self.active_channel_id.clone() {
+                    self.toggle_favorite(id);
+                }
             }
             KeyCode::Char('N') => {
                 self.config.notifications_enabled = !self.config.notifications_enabled;

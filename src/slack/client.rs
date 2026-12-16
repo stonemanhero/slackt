@@ -524,6 +524,17 @@ impl SlackClient {
         Ok(parse_client_counts(&json))
     }
 
+    /// Fetches a user's online presence (`active` = online, `away` = offline/away)
+    /// using `users.getPresence` (covered by the standard `users:read` scope).
+    pub async fn fetch_user_presence(&self, user_id: &str) -> Result<bool, String> {
+        let json = self
+            .get_polite("users.getPresence", &[("user", user_id)])
+            .await?;
+        let active = json["presence"].as_str() == Some("active")
+            || json["online"].as_bool().unwrap_or(false);
+        Ok(active)
+    }
+
     /// Computes unread message count for a single channel/group/DM using `conversations.info`
     /// (which returns `unread_count_display` for DMs/MPIMs and `last_read` for channels/groups)
     /// plus `conversations.history` when Slack omits the unread count.

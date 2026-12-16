@@ -80,6 +80,8 @@ pub struct SavedConfig {
     pub poll_interval_secs: u64,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
 }
 
 impl Default for SavedConfig {
@@ -89,6 +91,7 @@ impl Default for SavedConfig {
             last_channel_id: None,
             poll_interval_secs: default_poll_secs(),
             notifications_enabled: true,
+            favorites: Vec::new(),
         }
     }
 }

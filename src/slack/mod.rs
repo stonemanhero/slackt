@@ -51,6 +51,9 @@ pub enum ApiCommand {
         channel_ids: Vec<String>,
         self_user_id: Option<String>,
     },
+    SyncPresence {
+        user_ids: Vec<String>,
+    },
     LoadHistory {
         channel_id: String,
         silent: bool,
@@ -118,6 +121,10 @@ pub enum ApiEvent {
         unread_count: usize,
     },
     UnreadsBatchUpdated(HashMap<String, usize>),
+    PresenceUpdated {
+        user_id: String,
+        online: bool,
+    },
     HistoryLoaded {
         channel_id: String,
         messages: Vec<Message>,
@@ -208,6 +215,7 @@ impl SlackBridge {
                 let mut active_client: Option<SlackClient> = None;
                 let mut socket_cancel: Option<watch::Sender<bool>> = None;
                 let mut unread_cancel: Option<watch::Sender<bool>> = None;
+                let mut presence_cancel: Option<watch::Sender<bool>> = None;
 
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
@@ -218,6 +226,9 @@ impl SlackBridge {
                             if let Some(cancel) = unread_cancel.take() {
                                 let _ = cancel.send(true);
                             }
+                            if let Some(cancel) = presence_cancel.take() {
+                                let _ = cancel.send(true);
+                            }
                             break;
                         }
                         ApiCommand::Connect(auth) => {
@@ -225,6 +236,9 @@ impl SlackBridge {
                                 let _ = cancel.send(true);
                             }
                             if let Some(cancel) = unread_cancel.take() {
+                                let _ = cancel.send(true);
+                            }
+                            if let Some(cancel) = presence_cancel.take() {
                                 let _ = cancel.send(true);
                             }
                             let _ = evt_tx.send(ApiEvent::SocketState(SocketState::Off));
@@ -364,6 +378,50 @@ impl SlackBridge {
                                                 let _ = tx_ch.send(ApiEvent::ChannelUnreadUpdated {
                                                     channel_id: ch_id,
                                                     unread_count,
+                                                });
+                                            }
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(120)).await;
+                                    });
+                                }
+                            });
+                        }
+                        ApiCommand::SyncPresence { user_ids } => {
+                            let Some(client) = active_client.clone() else {
+                                continue;
+                            };
+                            if let Some(cancel) = presence_cancel.take() {
+                                let _ = cancel.send(true);
+                            }
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            presence_cancel = Some(cancel_tx);
+                            let tx = evt_tx.clone();
+                            tokio::spawn(async move {
+                                let sem = Arc::new(Semaphore::new(3));
+                                for uid in user_ids {
+                                    if *cancel_rx.borrow() {
+                                        break;
+                                    }
+                                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                                        break;
+                                    };
+                                    if *cancel_rx.borrow() {
+                                        drop(permit);
+                                        break;
+                                    }
+                                    let c = client.clone();
+                                    let tx_u = tx.clone();
+                                    let rx_u = cancel_rx.clone();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        if *rx_u.borrow() {
+                                            return;
+                                        }
+                                        if let Ok(online) = c.fetch_user_presence(&uid).await {
+                                            if !*rx_u.borrow() {
+                                                let _ = tx_u.send(ApiEvent::PresenceUpdated {
+                                                    user_id: uid,
+                                                    online,
                                                 });
                                             }
                                         }
