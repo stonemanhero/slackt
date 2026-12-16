@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+set -e
+
+APP_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CONFIG_DIR="${HOME}/.config/slackt"
+SYMLINK_PATH="${HOME}/.local/bin/slackt"
+ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+ICON_PATH="${ICON_DIR}/slackt.svg"
+DESKTOP_DIR="${HOME}/.local/share/applications"
+DESKTOP_PATH="${DESKTOP_DIR}/slackt.desktop"
+BIN_PATH="${APP_DIR}/target/release/slackt"
+REV_FILE="${APP_DIR}/target/release/.slackt-rev"
+
+current_rev() {
+  if [ -d "${APP_DIR}/.git" ]; then
+    git -C "${APP_DIR}" rev-parse HEAD 2>/dev/null || true
+  fi
+}
+
+current_branch() {
+  if [ -d "${APP_DIR}/.git" ]; then
+    git -C "${APP_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main"
+  else
+    echo "main"
+  fi
+}
+
+needs_rebuild() {
+  if [ ! -x "${BIN_PATH}" ]; then
+    return 0
+  fi
+  local rev
+  rev="$(current_rev)"
+  if [ -n "$rev" ] && [ "$(cat "${REV_FILE}" 2>/dev/null || true)" != "$rev" ]; then
+    return 0
+  fi
+  local newer
+  newer=$(find "${APP_DIR}/src" "${APP_DIR}/Cargo.toml" -type f -newer "${BIN_PATH}" 2>/dev/null | head -n 1)
+  if [ -n "$newer" ]; then
+    return 0
+  fi
+  return 1
+}
+
+ensure_dependencies() {
+  echo "==> Checking dependencies..."
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    if [ -f "${HOME}/.cargo/env" ]; then
+      # shellcheck source=/dev/null
+      source "${HOME}/.cargo/env"
+    fi
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "==> Installing Rust toolchain via rustup..."
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    # shellcheck source=/dev/null
+    source "${HOME}/.cargo/env"
+  else
+    echo "    ✓ Rust/Cargo OK ($(cargo --version))"
+  fi
+}
+
+check_git_updates() {
+  if [ ! -d "${APP_DIR}/.git" ] || ! command -v git >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! git -C "${APP_DIR}" remote get-url origin >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local branch
+  branch="$(current_branch)"
+  echo "==> Checking latest git code (origin/${branch})..."
+  if ! git -C "${APP_DIR}" fetch --quiet origin 2>/dev/null; then
+    echo "    (Could not reach remote 'origin' — continuing offline)"
+    return 0
+  fi
+
+  local local_rev remote_rev
+  local_rev="$(git -C "${APP_DIR}" rev-parse HEAD 2>/dev/null || true)"
+  remote_rev="$(git -C "${APP_DIR}" rev-parse "origin/${branch}" 2>/dev/null || true)"
+
+  if [ -n "$local_rev" ] && [ -n "$remote_rev" ]; then
+    if [ "$local_rev" = "$remote_rev" ]; then
+      echo "    ✓ You are on the latest version (${local_rev:0:7})"
+    else
+      local behind
+      behind="$(git -C "${APP_DIR}" rev-list --count "HEAD..origin/${branch}" 2>/dev/null || echo 0)"
+      if [ "$behind" -gt 0 ]; then
+        echo "    ★ New version available! (${behind} new commit(s) on origin/${branch})"
+        echo "      Run 'slackt update' (or './slackt update') to download and build the latest version."
+      else
+        echo "    ✓ Local branch is ahead of origin/${branch} (${local_rev:0:7})"
+      fi
+    fi
+  fi
+}
+
+build_binary() {
+  if ! command -v cargo >/dev/null 2>&1; then
+    if [ -f "${HOME}/.cargo/env" ]; then
+      # shellcheck source=/dev/null
+      source "${HOME}/.cargo/env"
+    fi
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "Error: Rust/Cargo is required to build Slackt TUI. Run './slackt install' first." >&2
+    exit 1
+  fi
+  echo "==> Building Slackt TUI (cargo build --release)..."
+  (cd "${APP_DIR}" && cargo build --release)
+  if [ -f "${BIN_PATH}" ]; then
+    touch "${BIN_PATH}"
+    local rev
+    rev="$(current_rev)"
+    if [ -n "$rev" ]; then
+      printf '%s\n' "$rev" > "${REV_FILE}"
+    fi
+  fi
+}
+
+install_desktop_icon() {
+  echo "==> Installing Linux application icon & desktop entry..."
+  mkdir -p "${ICON_DIR}" "${DESKTOP_DIR}"
+  if [ -f "${APP_DIR}/assets/slackt.svg" ]; then
+    cp -f "${APP_DIR}/assets/slackt.svg" "${ICON_PATH}"
+  fi
+
+  cat > "${DESKTOP_PATH}" <<EOF
+[Desktop Entry]
+Name=Slackt
+Comment=Fast Pure Rust Terminal Slack Client
+Exec=${SYMLINK_PATH}
+Icon=slackt
+Terminal=true
+Type=Application
+Categories=Network;InstantMessaging;Chat;ConsoleOnly;
+Keywords=slack;chat;messaging;terminal;tui;
+EOF
+  chmod 644 "${DESKTOP_PATH}"
+
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
+  fi
+}
+
+cmd_install() {
+  echo "==> Installing Slackt TUI from ${APP_DIR}..."
+  mkdir -p "${CONFIG_DIR}"
+  chmod 700 "${CONFIG_DIR}"
+
+  ensure_dependencies
+  check_git_updates
+  if needs_rebuild; then
+    build_binary
+  else
+    echo "    ✓ Release binary already up to date"
+  fi
+
+  echo "==> Creating CLI symlink at ${SYMLINK_PATH}..."
+  mkdir -p "$(dirname "${SYMLINK_PATH}")"
+  chmod +x "${APP_DIR}/slackt"
+  ln -sf "${APP_DIR}/slackt" "${SYMLINK_PATH}"
+
+  install_desktop_icon
+
+  if [ -f "${HOME}/.bashrc" ] && ! grep -q '\.local/bin' "${HOME}/.bashrc" 2>/dev/null; then
+    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${HOME}/.bashrc"
+  fi
+
+  echo "✓ Slackt TUI installed! Run 'slackt' in any terminal or launch Slackt from your application menu."
+}
+
+cmd_update() {
+  echo "==> Updating Slackt TUI in ${APP_DIR}..."
+  if [ ! -d "${APP_DIR}/.git" ]; then
+    echo "Error: ${APP_DIR} is not a git repository." >&2
+    exit 1
+  fi
+
+  local branch before_rev after_rev
+  branch="$(current_branch)"
+  before_rev="$(current_rev)"
+
+  git -C "${APP_DIR}" fetch origin
+  git -C "${APP_DIR}" pull --ff-only origin "${branch}"
+  after_rev="$(current_rev)"
+
+  if [ "$before_rev" = "$after_rev" ]; then
+    echo "✓ Already up to date (${after_rev:0:7})."
+  else
+    echo "==> Updated ${before_rev:0:7} -> ${after_rev:0:7}"
+  fi
+
+  ensure_dependencies
+  build_binary
+  install_desktop_icon
+  echo "✓ Slackt TUI updated!"
+}
+
+cmd_uninstall() {
+  echo "==> Removing CLI symlink, icon, and desktop entry..."
+  rm -f "${SYMLINK_PATH}" "${DESKTOP_PATH}" "${ICON_PATH}"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
+  fi
+  if [ "${1:-}" = "--purge" ]; then
+    echo "==> Removing saved config at ${CONFIG_DIR}..."
+    rm -rf "${CONFIG_DIR}"
+  else
+    echo "    (Saved config kept in ${CONFIG_DIR}. Run 'slackt uninstall --purge' to delete it too.)"
+  fi
+  echo "✓ Slackt TUI uninstalled."
+}
+
+case "${1:-}" in
+  build)
+    build_binary
+    ;;
+  install)
+    shift
+    cmd_install "$@"
+    ;;
+  update)
+    shift
+    cmd_update "$@"
+    ;;
+  check-update)
+    check_git_updates
+    ;;
+  uninstall|remove)
+    shift
+    cmd_uninstall "$@"
+    ;;
+  *)
+    if needs_rebuild; then
+      build_binary
+    fi
+    exec "${BIN_PATH}" "$@"
+    ;;
+esac
